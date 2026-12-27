@@ -1,0 +1,6 @@
+# 永远不要把真实 Key 和本地配置提交到公开仓库
+.env
+.env.*
+*.key
+ai-api-toolbox-config-*.json
+config.local.json
