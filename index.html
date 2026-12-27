@@ -75,6 +75,19 @@
     background:#172033;color:#fff;padding:11px 16px;border-radius:999px;opacity:0;pointer-events:none;
     transition:.25s;z-index:20;max-width:calc(100vw - 32px);text-align:center}
   .toast.show{opacity:1;transform:translateX(-50%)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .dialog-content{padding:20px}
+  .dialog-content h2{margin:0 0 8px;font-size:22px}
+  .dialog-content p{color:var(--muted);margin:8px 0}
+  .preview-list{display:grid;gap:12px;margin:16px 0;max-height:52vh;overflow:auto;padding-right:2px}
+  .preview-item{border:1px solid var(--line);border-radius:14px;padding:13px;background:var(--bg)}
+  .preview-item h3{margin:0 0 6px;font-size:16px;word-break:break-word}
+  .preview-item .meta{margin-top:5px}
+  .preview-status{margin-top:9px;border-radius:10px;padding:8px 10px;font-size:14px}
+  .preview-status.ok{background:rgba(18,128,92,.12);color:var(--ok)}
+  .preview-status.warn{background:rgba(181,71,8,.12);color:var(--warn)}
+  .preview-status.skip{background:rgba(217,45,32,.10);color:var(--danger)}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all}
 </style>
 </head>
 <body>
@@ -86,7 +99,7 @@
       <span class="badge">数据只存本机浏览器</span>
       <span class="badge">零服务器费用</span>
       <span class="badge">Key 默认打码</span>
-      <span class="badge">V1.0</span>
+      <span class="badge">V1.0.1</span>
     </div>
   </header>
 
@@ -116,7 +129,7 @@
 
     <section class="panel">
       <h2>安全说明</h2>
-      <p>本工具没有服务器，不会把你的 Key 上传到 GitHub 或任何第三方。连接测试只会从你的浏览器直接请求你填写的服务商接口。</p>
+      <p>本工具没有自己的服务器，不会把你的 Key 上传到 GitHub。只有你主动测试连接时，浏览器才会把 Key 直接发送到你填写的服务商接口；首次测试前会先展示目标域名并要求确认。</p>
       <p>浏览器本地保存不是保险箱：不要在公用设备上保存 Key；怀疑泄露时，立刻去服务商后台删除并重新生成。</p>
     </section>
   </main>
@@ -160,11 +173,44 @@
   </form>
 </dialog>
 
+<dialog id="importDialog" aria-labelledby="importTitle">
+  <div class="dialog-content">
+    <h2 id="importTitle">导入配置预览</h2>
+    <p id="importSummary"></p>
+    <p>导入不会自动测试连接，也不会发送 API Key。重复或冲突的配置会跳过，不会覆盖现有配置。</p>
+    <div id="importPreviewList" class="preview-list"></div>
+    <div class="form-actions">
+      <button type="button" id="importCancelBtn">取消导入</button>
+      <button type="button" id="importConfirmBtn" class="primary">确认导入</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="testConfirmDialog" aria-labelledby="testConfirmTitle">
+  <div class="dialog-content">
+    <h2 id="testConfirmTitle">确认发送 API Key？</h2>
+    <p>这是这条配置第一次向该接口测试连接。确认后，浏览器才会发送请求。</p>
+    <div class="preview-item">
+      <div class="meta">配置：<b id="testConfirmName"></b></div>
+      <div class="meta">服务商：<b id="testConfirmProvider"></b></div>
+      <div class="meta">目标域名：<b id="testConfirmHost" class="mono"></b></div>
+      <div class="meta">完整请求地址：<span id="testConfirmUrl" class="mono"></span></div>
+    </div>
+    <p>API Key 将通过 Authorization 请求头发送到上面的域名。取消则不会发出任何请求。</p>
+    <div class="form-actions">
+      <button type="button" id="testCancelBtn">取消</button>
+      <button type="button" id="testConfirmBtn" class="primary">确认并测试</button>
+    </div>
+  </div>
+</dialog>
+
 <div id="toast" class="toast" role="status"></div>
 
 <script>
 "use strict";
 const STORAGE_KEY = "ai-api-toolbox-v1";
+const TEST_CONFIRMATIONS_KEY = "ai-api-toolbox-test-confirmations-v1";
+const KEY_AUTO_HIDE_MS = 15000;
 const PRESETS = [
   {id:"openai", name:"OpenAI", baseUrl:"https://api.openai.com/v1", model:"gpt-4o-mini"},
   {id:"deepseek", name:"DeepSeek", baseUrl:"https://api.deepseek.com/v1", model:"deepseek-chat"},
@@ -176,6 +222,10 @@ const PRESETS = [
 const $ = (id) => document.getElementById(id);
 let state = load();
 let revealed = new Set();
+let revealTimers = new Map();
+let testConfirmations = loadTestConfirmations();
+let pendingImport = [];
+let pendingTestConfirmation = null;
 
 function load(){
   try{
@@ -187,6 +237,37 @@ function load(){
   }catch(e){ return {profiles:[], activeId:null}; }
 }
 function save(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+function loadTestConfirmations(){
+  try{
+    const data = JSON.parse(localStorage.getItem(TEST_CONFIRMATIONS_KEY) || "[]");
+    return new Set(Array.isArray(data) ? data.filter(x => typeof x === "string") : []);
+  }catch(e){ return new Set(); }
+}
+function saveTestConfirmations(){
+  try{ localStorage.setItem(TEST_CONFIRMATIONS_KEY, JSON.stringify([...testConfirmations])); }catch(e){}
+}
+function hideKey(id, shouldRender = true){
+  const timer = revealTimers.get(id);
+  if(timer) clearTimeout(timer);
+  revealTimers.delete(id);
+  const wasShown = revealed.delete(id);
+  if(wasShown && shouldRender) render();
+  return wasShown;
+}
+function hideAllKeys(shouldRender = true){
+  for(const timer of revealTimers.values()) clearTimeout(timer);
+  revealTimers.clear();
+  const wasShown = revealed.size > 0;
+  revealed.clear();
+  if(wasShown && shouldRender) render();
+}
+function showKey(id){
+  hideKey(id, false);
+  revealed.add(id);
+  const timer = setTimeout(() => hideKey(id), KEY_AUTO_HIDE_MS);
+  revealTimers.set(id, timer);
+  render();
+}
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,9); }
 function esc(s){
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -207,11 +288,49 @@ function toast(msg){
 function normalizeBaseUrl(url){
   return String(url || "").trim().replace(/\/+$/,"");
 }
-function validUrl(url){
+function parseBaseUrl(url){
+  const value = normalizeBaseUrl(url);
+  if(!value || /\s/.test(value)) return null;
   try{
-    const u = new URL(url);
-    return u.protocol === "https:" || (u.protocol === "http:" && ["localhost","127.0.0.1"].includes(u.hostname));
-  }catch(e){ return false; }
+    const u = new URL(value);
+    const isLocalHttp = u.protocol === "http:" && ["localhost","127.0.0.1","::1","[::1]"].includes(u.hostname);
+    if(u.protocol !== "https:" && !isLocalHttp) return null;
+    if(u.username || u.password || u.search || u.hash) return null;
+    return u;
+  }catch(e){ return null; }
+}
+function validUrl(url){ return parseBaseUrl(url) !== null; }
+function modelsRequestUrl(baseUrl){
+  const parsed = parseBaseUrl(baseUrl);
+  if(!parsed) return null;
+  return normalizeBaseUrl(parsed.href) + "/models";
+}
+function endpointWarning(profile){
+  const parsed = parseBaseUrl(profile.baseUrl);
+  if(!parsed) return {level:"skip", text:"接口地址不合法，已跳过。"};
+  if(parsed.protocol === "http:") return {level:"warn", text:"本机调试地址，请确认这是你自己的本地服务。"};
+  const preset = PRESETS.find(x => x.id === profile.provider);
+  if(!preset || preset.id === "custom"){
+    return {level:"warn", text:"自定义接口，请仔细核对域名是否为你信任的服务。"};
+  }
+  if(normalizeBaseUrl(profile.baseUrl) !== normalizeBaseUrl(preset.baseUrl)){
+    return {level:"warn", text:"该地址与" + preset.name + "预设地址不一致，请确认这是你信任的接口。"};
+  }
+  return {level:"ok", text:"与" + preset.name + "预设地址一致。"};
+}
+function duplicateIdentity(profile){
+  return [profile.provider, normalizeBaseUrl(profile.baseUrl).toLowerCase(), String(profile.model || "").trim().toLowerCase()].join("|");
+}
+function duplicateReason(candidate, existingProfiles){
+  const identity = duplicateIdentity(candidate);
+  const sameEndpoint = existingProfiles.filter(p => duplicateIdentity(p) === identity);
+  if(sameEndpoint.some(p => String(p.apiKey || "") === String(candidate.apiKey || ""))){
+    return "与现有配置重复（服务商、接口、模型和 Key 相同），已跳过，不会覆盖。";
+  }
+  if(sameEndpoint.some(p => String(p.name || "").trim().toLowerCase() === String(candidate.name || "").trim().toLowerCase())){
+    return "与现有配置同名且接口、模型相同，但 Key 不同，已跳过，不会覆盖。";
+  }
+  return "";
 }
 
 function render(){
@@ -282,7 +401,7 @@ $("form").addEventListener("submit", (e) => {
   e.preventDefault();
   const baseUrl = normalizeBaseUrl($("fBaseUrl").value);
   if(!validUrl(baseUrl)){
-    alert("接口地址不对：请填 https:// 开头的完整地址（本机调试可用 http://localhost）。");
+    alert("接口地址不对：请填 https:// 开头的完整地址，不要包含用户名、密码、查询参数或 # 片段；本机调试可用 http://localhost、http://127.0.0.1 或 http://[::1]。");
     return;
   }
   const id = $("fId").value || uid();
@@ -300,25 +419,66 @@ $("form").addEventListener("submit", (e) => {
     note: $("fNote").value.trim(),
     updatedAt: new Date().toISOString()
   };
+  if(old && normalizeBaseUrl(old.baseUrl) !== baseUrl){
+    testConfirmations = new Set([...testConfirmations].filter(x => !x.startsWith(id + "|")));
+    saveTestConfirmations();
+  }
   if(old) Object.assign(old, profile); else state.profiles.push(profile);
   if(!state.activeId) state.activeId = id;
   save(); render(); $("editor").close();
   toast(old ? "配置已更新" : "配置已保存，只存在这台设备");
 });
 
+function settleTestConfirmation(confirmed){
+  if(!pendingTestConfirmation) return;
+  const pending = pendingTestConfirmation;
+  pendingTestConfirmation = null;
+  if(confirmed){
+    testConfirmations.add(pending.record);
+    saveTestConfirmations();
+  }
+  pending.resolve(confirmed);
+}
+function confirmFirstTest(p, requestUrl){
+  const record = p.id + "|" + requestUrl;
+  if(testConfirmations.has(record)) return Promise.resolve(true);
+  const parsed = new URL(requestUrl);
+  $("testConfirmName").textContent = p.name;
+  $("testConfirmProvider").textContent = providerName(p.provider);
+  $("testConfirmHost").textContent = parsed.host;
+  $("testConfirmUrl").textContent = requestUrl;
+  return new Promise(resolve => {
+    pendingTestConfirmation = {record, requestUrl, resolve};
+    $("testConfirmDialog").showModal();
+  });
+}
+
 async function testConnection(p, box){
-  box.className = "status show info";
-  box.textContent = "正在连接服务商，稍等…";
   if(!p.apiKey){
     box.className = "status show err";
     box.textContent = "还没有填 API Key，先点「编辑」填上再测试。";
     return;
   }
+  const requestUrl = modelsRequestUrl(p.baseUrl);
+  if(!requestUrl){
+    box.className = "status show err";
+    box.textContent = "接口地址不合法，已阻止发送 API Key。请编辑配置，改用合法的 HTTPS 地址；不要包含用户名、密码、查询参数或 # 片段。";
+    return;
+  }
+  const confirmed = await confirmFirstTest(p, requestUrl);
+  box = $("status-" + p.id) || box;
+  if(!confirmed){
+    box.className = "status show info";
+    box.textContent = "已取消测试，没有发出请求，也没有发送 API Key。";
+    return;
+  }
+  box.className = "status show info";
+  box.textContent = "正在连接服务商，稍等…";
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   const started = performance.now();
   try{
-    const res = await fetch(p.baseUrl + "/models", {
+    const res = await fetch(requestUrl, {
       method:"GET",
       headers:{Authorization:"Bearer " + p.apiKey},
       signal:ctrl.signal
@@ -359,18 +519,22 @@ $("list").addEventListener("click", async (e) => {
   if(!p) return;
   const act = btn.dataset.act;
   if(act === "activate"){
+    hideAllKeys(false);
     state.activeId = p.id; save(); render(); toast("已切换到「" + p.name + "」");
   }else if(act === "edit"){
+    hideAllKeys();
     openEditor(p);
   }else if(act === "delete"){
+    hideKey(p.id);
     if(confirm("确定删除「" + p.name + "」吗？它保存的 Key 也会一起删掉，不能恢复。")){
       state.profiles = state.profiles.filter(x => x.id !== p.id);
       if(state.activeId === p.id) state.activeId = state.profiles[0]?.id || null;
-      revealed.delete(p.id); save(); render(); toast("已删除");
+      testConfirmations = new Set([...testConfirmations].filter(x => !x.startsWith(p.id + "|")));
+      saveTestConfirmations();
+      hideKey(p.id, false); save(); render(); toast("已删除");
     }
   }else if(act === "toggleKey"){
-    revealed.has(p.id) ? revealed.delete(p.id) : revealed.add(p.id);
-    render();
+    revealed.has(p.id) ? hideKey(p.id) : showKey(p.id);
   }else if(act === "copy"){
     const text = [
       "服务商：" + providerName(p.provider),
@@ -400,9 +564,76 @@ $("exportBtn").addEventListener("click", () => {
   a.href = URL.createObjectURL(blob);
   a.download = "ai-api-toolbox-config-" + new Date().toISOString().slice(0,10) + ".json";
   a.click();
+  if(includeKeys) $("exportKeys").checked = false;
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   toast(includeKeys ? "已导出（含 Key，妥善保管）" : "已导出（不含 Key）");
 });
+
+function prepareImport(incoming){
+  const accepted = [];
+  const preview = [];
+  const comparisonPool = [...state.profiles];
+  incoming.forEach((raw, index) => {
+    const fallbackName = "第 " + (index + 1) + " 条配置";
+    if(!raw || typeof raw !== "object" || Array.isArray(raw)){
+      preview.push({name:fallbackName, provider:"custom", baseUrl:"", model:"", apiKey:"", status:"skip", message:"格式不正确，已跳过。"});
+      return;
+    }
+    const profile = {
+      id:uid(),
+      provider:PRESETS.some(x => x.id === raw.provider) ? raw.provider : "custom",
+      name:String(raw.name || "").trim().slice(0,60),
+      baseUrl:normalizeBaseUrl(raw.baseUrl),
+      apiKey:String(raw.apiKey || ""),
+      model:String(raw.model || "").trim().slice(0,120),
+      temperature:Number.isFinite(Number(raw.temperature)) ? Number(raw.temperature) : 0.7,
+      maxTokens:raw.maxTokens && Number.isFinite(Number(raw.maxTokens)) ? Number(raw.maxTokens) : null,
+      note:String(raw.note || "").slice(0,300),
+      updatedAt:new Date().toISOString()
+    };
+    if(!profile.name || !profile.baseUrl || !profile.model){
+      preview.push({...profile, name:profile.name || fallbackName, status:"skip", message:"缺少配置名称、Base URL 或模型，已跳过。"});
+      return;
+    }
+    if(!validUrl(profile.baseUrl)){
+      preview.push({...profile, status:"skip", message:"Base URL 不合法。远程接口必须使用 HTTPS，且不能包含用户名、密码、查询参数或 # 片段；已跳过。"});
+      return;
+    }
+    const duplicate = duplicateReason(profile, comparisonPool);
+    if(duplicate){
+      preview.push({...profile, status:"skip", message:duplicate});
+      return;
+    }
+    const warning = endpointWarning(profile);
+    accepted.push(profile);
+    comparisonPool.push(profile);
+    preview.push({...profile, status:warning.level, message:warning.text});
+  });
+  return {accepted, preview};
+}
+function showImportPreview(result, total){
+  pendingImport = result.accepted;
+  const skipped = total - result.accepted.length;
+  $("importSummary").textContent = "共读取 " + total + " 条配置：" + result.accepted.length + " 条可导入，" + skipped + " 条跳过。";
+  $("importPreviewList").innerHTML = result.preview.map(p => {
+    const parsed = parseBaseUrl(p.baseUrl);
+    const host = parsed ? parsed.host : "无法识别";
+    return `<article class="preview-item">
+      <h3>${esc(p.name)}</h3>
+      <div class="meta">服务商：<b>${esc(providerName(p.provider))}</b></div>
+      <div class="meta">Base URL：<span class="mono">${esc(p.baseUrl || "未填写")}</span></div>
+      <div class="meta">域名：<b class="mono">${esc(host)}</b></div>
+      <div class="meta">模型：<b>${esc(p.model || "未填写")}</b></div>
+      <div class="meta">API Key：${p.apiKey ? "包含（预览中不显示完整 Key）" : "不包含"}</div>
+      <div class="preview-status ${esc(p.status)}">${p.status === "warn" ? "⚠ " : ""}${esc(p.message)}</div>
+    </article>`;
+  }).join("");
+  const confirmBtn = $("importConfirmBtn");
+  confirmBtn.disabled = result.accepted.length === 0;
+  confirmBtn.textContent = result.accepted.length ? "确认导入 " + result.accepted.length + " 条" : "没有可导入配置";
+  hideAllKeys();
+  $("importDialog").showModal();
+}
 
 $("importBtn").addEventListener("click", () => $("importFile").click());
 $("importFile").addEventListener("change", async (e) => {
@@ -412,30 +643,48 @@ $("importFile").addEventListener("change", async (e) => {
   try{
     const data = JSON.parse(await file.text());
     const incoming = Array.isArray(data) ? data : data.profiles;
-    if(!Array.isArray(incoming)) throw new Error("格式不对");
-    const clean = incoming.filter(p => p && p.name && p.baseUrl && p.model && validUrl(normalizeBaseUrl(p.baseUrl)))
-      .map(p => ({
-        id:uid(), provider:PRESETS.some(x => x.id === p.provider) ? p.provider : "custom",
-        name:String(p.name).slice(0,60), baseUrl:normalizeBaseUrl(p.baseUrl),
-        apiKey:String(p.apiKey || ""), model:String(p.model).slice(0,120),
-        temperature:Number(p.temperature ?? 0.7), maxTokens:p.maxTokens ? Number(p.maxTokens) : null,
-        note:String(p.note || "").slice(0,300), updatedAt:new Date().toISOString()
-      }));
-    if(!clean.length) throw new Error("没有可导入的配置");
-    state.profiles.push(...clean);
-    if(!state.activeId) state.activeId = clean[0].id;
-    save(); render();
-    toast("已导入 " + clean.length + " 条配置（与原有配置合并）");
+    if(!Array.isArray(incoming) || !incoming.length) throw new Error("格式不对");
+    showImportPreview(prepareImport(incoming), incoming.length);
   }catch(err){
     alert("导入失败：这不是 AI-API-Toolbox 导出的配置文件，或文件已损坏。原有配置没有被改动。");
   }
 });
+$("importCancelBtn").addEventListener("click", () => $("importDialog").close());
+$("importConfirmBtn").addEventListener("click", () => {
+  if(!pendingImport.length) return;
+  const imported = pendingImport;
+  pendingImport = [];
+  state.profiles.push(...imported);
+  if(!state.activeId) state.activeId = imported[0].id;
+  save(); render();
+  $("importDialog").close();
+  toast("已导入 " + imported.length + " 条配置；重复项已跳过，没有覆盖现有配置");
+});
+$("importDialog").addEventListener("close", () => {
+  pendingImport = [];
+  hideAllKeys();
+});
+$("testCancelBtn").addEventListener("click", () => {
+  settleTestConfirmation(false);
+  $("testConfirmDialog").close();
+});
+$("testConfirmBtn").addEventListener("click", () => {
+  settleTestConfirmation(true);
+  $("testConfirmDialog").close();
+});
+$("testConfirmDialog").addEventListener("close", () => {
+  settleTestConfirmation(false);
+  hideAllKeys();
+});
+$("editor").addEventListener("close", () => hideAllKeys());
 
 $("clearBtn").addEventListener("click", () => {
   if(!state.profiles.length){ toast("本来就是空的"); return; }
   if(confirm("确定清空全部 " + state.profiles.length + " 条配置吗？建议先导出备份。") &&
      confirm("再确认一次：清空后不能恢复，继续吗？")){
-    state = {profiles:[], activeId:null}; revealed.clear();
+    hideAllKeys(false);
+    state = {profiles:[], activeId:null};
+    testConfirmations.clear(); saveTestConfirmations();
     save(); render(); toast("已清空");
   }
 });
