@@ -226,6 +226,7 @@ let revealTimers = new Map();
 let testConfirmations = loadTestConfirmations();
 let pendingImport = [];
 let pendingTestConfirmation = null;
+let connectionTestRuns = new Map();
 
 function load(){
   try{
@@ -453,27 +454,54 @@ function confirmFirstTest(p, requestUrl){
   });
 }
 
+async function endpointReturnsRedirect(requestUrl){
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try{
+    const res = await fetch(requestUrl, {
+      method:"GET",
+      redirect:"manual",
+      credentials:"omit",
+      cache:"no-store",
+      signal:ctrl.signal
+    });
+    return res.type === "opaqueredirect" ||
+      [301, 302, 303, 307, 308].includes(res.status);
+  }catch(e){
+    return false;
+  }finally{
+    clearTimeout(timer);
+  }
+}
+
 async function testConnection(p, box){
+  const runId = (connectionTestRuns.get(p.id) || 0) + 1;
+  connectionTestRuns.set(p.id, runId);
+  const isLatestRun = () => connectionTestRuns.get(p.id) === runId;
+  const setStatus = (className, text) => {
+    if(!isLatestRun()) return false;
+    box = $("status-" + p.id) || box;
+    box.className = className;
+    box.textContent = text;
+    return true;
+  };
+
   if(!p.apiKey){
-    box.className = "status show err";
-    box.textContent = "还没有填 API Key，先点「编辑」填上再测试。";
+    setStatus("status show err", "还没有填 API Key，先点「编辑」填上再测试。");
     return;
   }
   const requestUrl = modelsRequestUrl(p.baseUrl);
   if(!requestUrl){
-    box.className = "status show err";
-    box.textContent = "接口地址不合法，已阻止发送 API Key。请编辑配置，改用合法的 HTTPS 地址；不要包含用户名、密码、查询参数或 # 片段。";
+    setStatus("status show err", "接口地址不合法，已阻止发送 API Key。请编辑配置，改用合法的 HTTPS 地址；不要包含用户名、密码、查询参数或 # 片段。");
     return;
   }
   const confirmed = await confirmFirstTest(p, requestUrl);
-  box = $("status-" + p.id) || box;
+  if(!isLatestRun()) return;
   if(!confirmed){
-    box.className = "status show info";
-    box.textContent = "已取消测试，没有发出请求，也没有发送 API Key。";
+    setStatus("status show info", "已取消测试，没有发出请求，也没有发送 API Key。");
     return;
   }
-  box.className = "status show info";
-  box.textContent = "正在连接服务商，稍等…";
+  setStatus("status show info", "正在连接服务商，稍等…");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   const started = performance.now();
@@ -481,8 +509,10 @@ async function testConnection(p, box){
     const res = await fetch(requestUrl, {
       method:"GET",
       headers:{Authorization:"Bearer " + p.apiKey},
+      redirect:"error",
       signal:ctrl.signal
     });
+    if(!isLatestRun()) return;
     const ms = Math.round(performance.now() - started);
     if(res.ok){
       let extra = "";
@@ -494,20 +524,21 @@ async function testConnection(p, box){
             (models.includes(p.model) ? "，包含你填的模型" : "，但没找到你填的模型名，请核对");
         }
       }catch(e){ /* 有些接口返回格式不同，能连通即可 */ }
-      box.className = "status show ok";
-      box.textContent = "连接成功（" + ms + " ms）" + extra + "。";
+      setStatus("status show ok", "连接成功（" + ms + " ms）" + extra + "。");
     }else if(res.status === 401 || res.status === 403){
-      box.className = "status show err";
-      box.textContent = "服务商拒绝了这个 Key（HTTP " + res.status + "）：多半是 Key 填错、已删除或没开通权限。";
+      setStatus("status show err", "服务商拒绝了这个 Key（HTTP " + res.status + "）：多半是 Key 填错、已删除或没开通权限。");
     }else{
-      box.className = "status show err";
-      box.textContent = "接口有响应但不正常（HTTP " + res.status + "），请核对接口地址和模型权限。";
+      setStatus("status show err", "接口有响应但不正常（HTTP " + res.status + "），请核对接口地址和模型权限。");
     }
   }catch(e){
-    box.className = "status show err";
-    box.textContent = e.name === "AbortError"
-      ? "连接超时（15 秒）：检查网络，或服务商接口暂时不可用。"
-      : "浏览器没能直连这个接口。可能是网络问题，也可能是服务商不允许网页跨域调用——这不等于 Key 是假的，可换个软件再测。";
+    if(!isLatestRun()) return;
+    if(e.name === "AbortError"){
+      setStatus("status show err", "连接超时（15 秒）：检查网络，或服务商接口暂时不可用。");
+    }else if(await endpointReturnsRedirect(requestUrl)){
+      setStatus("status show err", "接口返回了重定向。为保护 API Key，工具已停止跟随。请将 Base URL 修改为服务商提供的最终接口地址后重试。");
+    }else{
+      setStatus("status show err", "浏览器没能直连这个接口。可能是网络问题，也可能是服务商不允许网页跨域调用——这不等于 Key 是假的，可换个软件再测。");
+    }
   }finally{ clearTimeout(timer); }
 }
 
